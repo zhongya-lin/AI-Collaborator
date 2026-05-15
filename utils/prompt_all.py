@@ -116,7 +116,7 @@ class IdeaScore(BaseModel):
     justification: str = Field(..., description="A brutal, 2-sentence justification for these scores.")
 
 
-class IdeaJudge(BaseModel):
+class IdeaJudge:
     def __init__(self) -> None:
         self.idea_judge_prompt = """You are a strict Physcial and Mathematical Verification Agent.
         Review the following research hypothesis:

@@ -330,8 +330,11 @@ async def generate_temp_idea(
 
     if len(idea_str_archive) > 5:
         prev_ideas_string = "\n\n".join([i['Abstract'] for i in idea_str_archive[:6]])
-    else:
+    elif len(idea_str_archive) > 0:
         prev_ideas_string = "\n\n".join([i['Abstract'] for i in idea_str_archive])
+    else:
+        prev_ideas_string = ""
+        print("No previous idea.")
     print(f"Previous ideas string: {prev_ideas_string}")
 
     # Run generations concurrently using asyncio.gather
