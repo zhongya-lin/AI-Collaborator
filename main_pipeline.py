@@ -47,7 +47,7 @@ def extract_literature_variation(lit_review_text: str, variation_kw: str) -> str
         exit()
 
 # ==========================================
-# PHASE 4: FINAL GRANT COMPILATION
+# PHASE: FINAL GRANT COMPILATION
 # ==========================================
 async def compile_final_proposal(base_path: str, client, model: str, lit_variation: str = "Gap-Focused"):
     print("\n=======================================================")

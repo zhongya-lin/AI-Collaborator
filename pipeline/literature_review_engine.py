@@ -77,14 +77,8 @@ async def fetch_and_parse_pdf(session: aiohttp.ClientSession, url: str) -> str:
 
             doc.close()
 
-            # Heuristic Compression: Get Intro/Methods (Front) and Conclusion (Back)
-            # Skip the middle to save token context
-            if len(full_text) < 6000:
-                return full_text
-            else:
-                front = full_text[:3000]
-                back = full_text[-3000:]
-                return f"{front}\n\n...[PDF MIDDLE TRUNCATED]...\n\n{back}"
+            # # Return the full document text for RAG processing later
+            return full_text
     except Exception as e:
         print(f"[PDF Fetch Failed] {url} - {str(e)[:50]}")
         return ""
@@ -117,7 +111,7 @@ async def enrich_papers_with_pdfs(papers: List[Dict]) -> List[Dict]:
 
 
 # ==========================================
-# 3. GRAPH TRAVERSAL & FILTERING
+# GRAPH TRAVERSAL & FILTERING
 # ==========================================
 async def fetch_semantic_scholar(session: aiohttp.ClientSession, url: str, params: dict = None) -> dict:
     """Helper to fetch from API with API Key authentication and high concurrency."""
@@ -154,7 +148,7 @@ async def expand_search_and_traverse(idea: Dict) -> List[Dict]:
     print("\n--- Phase: Search & Graph Traversal ---")
 
     # CLEAN UP QUERIES:
-    # 1. Remove underscores from Name
+    # Remove underscores from Name
     name_clean = idea.get('Name', '').replace('_', ' ')
 
     title = idea.get('Title', '')
@@ -163,7 +157,7 @@ async def expand_search_and_traverse(idea: Dict) -> List[Dict]:
     meaningful_words = [word for word in noun_phrases]
     print(f"   {len(meaningful_words)} noun_phrases found in the title for paper searching.")
 
-    # # 3. Method keyword
+    # # Method keyword
     # method_clean = idea.get('Simulations', '').split()[0] if idea.get('Simulations') else ""
 
     queries = [name_clean,]
@@ -213,7 +207,7 @@ async def expand_search_and_traverse(idea: Dict) -> List[Dict]:
 
 
 # ==========================================
-# 3. SEMANTIC FILTERING (GPU/CPU Bound)
+# SEMANTIC FILTERING (GPU/CPU Bound)
 # ==========================================
 def filter_top_k_papers(idea: Dict, papers: List[Dict], top_k: int = 20):
     """Uses local embeddings to rank papers by semantic similarity to our hypothesis."""
@@ -243,7 +237,7 @@ def filter_top_k_papers(idea: Dict, papers: List[Dict], top_k: int = 20):
 
 
 # ==========================================
-# 4. CITATION CHECKER
+# CITATION CHECKER
 # ==========================================
 def get_hallucinated_citations(review_text: str, valid_ids: Set[str]) -> Set[str]:
     """Scans text for [ID] formatting and checks if the ID is real."""
@@ -253,18 +247,63 @@ def get_hallucinated_citations(review_text: str, valid_ids: Set[str]) -> Set[str
     return hallucinated
 
 
+def extract_relevant_chunks(full_text: str, query: str, top_k: int = 4, chunk_size: int = 1500) -> str:
+    """Chunks full paper text and retrieves the most relevant sections using local embeddings."""
+    if not full_text or len(full_text) < chunk_size:
+        return full_text
+
+    # Basic paragraph splitting
+    paragraphs = [p.strip() for p in full_text.split('\n\n') if len(p.strip()) > 50]
+    
+    # Group paragraphs into coherent chunks
+    chunks = []
+    current_chunk = ""
+    for p in paragraphs:
+        if len(current_chunk) + len(p) < chunk_size:
+            current_chunk += p + "\n\n"
+        else:
+            chunks.append(current_chunk.strip())
+            current_chunk = p + "\n\n"
+    if current_chunk:
+        chunks.append(current_chunk.strip())
+
+    if len(chunks) <= top_k:
+        return "\n...\n".join(chunks)
+
+    # Compute embeddings for RAG
+    query_emb = embedding_model.encode(query, convert_to_tensor=True)
+    chunk_embs = embedding_model.encode(chunks, convert_to_tensor=True)
+
+    # Calculate Cosine Similarity
+    cosine_scores = util.cos_sim(query_emb, chunk_embs)[0]
+    
+    # Retrieve top K most relevant chunks
+    top_results = torch.topk(cosine_scores, k=min(top_k, len(chunks)))
+
+    # Sort indices to maintain chronological order of the paper
+    selected_indices = sorted(top_results[1].tolist())
+    
+    relevant_text = "\n\n...[RAG: RELEVANT SECTION RETRIEVED]...\n\n".join([chunks[i] for i in selected_indices])
+    return relevant_text
+
+
 # ==========================================
-# 4. MAP-REDUCE & MULTI-PASS SYNTHESIS PIPELINE
+# MAP-REDUCE & MULTI-PASS SYNTHESIS PIPELINE
 # ==========================================
 async def generate_mini_review(batch_idx: int, papers: List[Dict], idea: Dict, client, model) -> str:
     """MAP phase: Analyzes a small batch of papers."""
     print(f"Generating mini-review for batch {batch_idx}...")
 
+    # Construct a strong query based on the PI's core idea
+    query = f"{idea.get('Title', '')} {idea.get('Short Hypothesis', '')} {idea.get('Simulations', '')}"
+
     papers_text = ""
     for p in papers:
         papers_text += f"\n--- PAPER ID: [{p['paperId']}] ---\nTitle: {p['title']}\nAbstract: {p['abstract']}\n"
         if p.get("full_text"):
-            papers_text += f"Deep PDF Extract (Methods/Conclusion):\n{p['full_text']}\n"
+            # Apply Domain-Aware RAG here instead of raw full text
+            relevant_sections = extract_relevant_chunks(p["full_text"], query=query, top_k=4)
+            papers_text += f"Relevant PDF Extracts (Dynamic RAG Retrieval):\n{relevant_sections}\n"
 
     prompt = all_prompts.mini_review_prompt(idea, papers_text)
 
@@ -322,7 +361,7 @@ async def evaluate_and_combine_reviews(strategy_name: str, strategy_instruction:
 
 
 # ==========================================
-# 6. MAIN EXECUTION PIPELINE
+# MAIN EXECUTION PIPELINE
 # ==========================================
 def cluster_and_batch_papers(papers: List[Dict], embeddings: torch.Tensor, num_clusters: int = 3):
     """Clusters papers by topic so each mini-review has a cohesive theme."""
@@ -347,29 +386,29 @@ async def run_exhaustive_review(idea_path: str, model_name, num_drafts, citation
 
     print(f"Target Idea: {target_idea['Title']}")
 
-    # 1. Graph Traversal (Assume expand_search_and_traverse is defined above)
+    # Graph Traversal (Assume expand_search_and_traverse is defined above)
     raw_papers = await expand_search_and_traverse(target_idea)
 
-    # 2. Semantic Filter (Assume filter_top_k_papers is defined above)
+    # Semantic Filter (Assume filter_top_k_papers is defined above)
     cite_number = min(len(raw_papers), citation_num)
     top_papers, paper_embedding = filter_top_k_papers(target_idea, raw_papers, top_k=cite_number)
 
     enriched_papers = await enrich_papers_with_pdfs(top_papers)
     valid_paper_ids = {p["paperId"] for p in enriched_papers}
 
-    # 3. MAP: Generate mini-reviews
+    # MAP: Generate mini-reviews
     # batches = cluster_and_batch_papers(top_papers, paper_embedding)
     batch_size = 8
     batches = [enriched_papers[i:i + batch_size] for i in range(0, len(enriched_papers), batch_size)]
     map_tasks = [generate_mini_review(i + 1, b, target_idea, client, client_model) for i, b in enumerate(batches)]
     mini_reviews = await asyncio.gather(*map_tasks)
 
-    # 4. REDUCE (Multi-Pass): Generate distinct drafts
+    # REDUCE (Multi-Pass): Generate distinct drafts
     draft_tasks = [generate_draft_synthesis(i + 1, mini_reviews, target_idea, client, client_model) for i in
                    range(num_drafts)]
     drafts = await asyncio.gather(*draft_tasks)
 
-    # 5. EVALUATE & COMBINE: Multiple Editorial Strategies
+    # EVALUATE & COMBINE: Multiple Editorial Strategies
     all_strategies = all_prompts.strategy_focus()
     for key, value in all_strategies:
         if key.lower() == main_target.lower():

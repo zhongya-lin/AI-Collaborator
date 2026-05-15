@@ -3,6 +3,10 @@ import json
 import os.path as osp
 import os
 import re
+import sys
+import io
+import contextlib
+import sympy
 import traceback
 import asyncio
 from typing import Any, Dict, List, Optional
@@ -17,7 +21,7 @@ from utils.llm import AVAILABLE_LLMS, create_client, get_response_from_llm
 from utils.memory_manager import MemoryManager
 from tools.semantic_scholar import SemanticScholarSearchTool
 
-from utils.prompt_all import BaseIdeaPrompt, IdeaDetails, AgentAction, TournamentResult
+from utils.prompt_all import BaseIdeaPrompt, IdeaDetails, AgentAction, TournamentResult, IdeaJudge
 from utils.fix_latex import fix_latex_in_json
 
 
@@ -27,6 +31,9 @@ idea_generation_prompt = prompts.idea_generation_prompt
 idea_reflection_prompt = prompts.idea_reflection_prompt
 evaluator_system_prompt = prompts.evaluator_system_prompt
 evaluator_task_prompt = prompts.evaluator_task_prompt
+
+idea_judge = IdeaJudge()
+idea_judge_prompt = idea_judge.idea_judge_prompt
 # # Memory
 memory = MemoryManager()
 failed_memory = memory.get_failed_ideas()
@@ -186,6 +193,59 @@ async def generate_single_proposal(
     return None
 
 
+async def run_symbolic_verification(idea: dict, client: Any, model: str, max_retries: int = 2) -> tuple[bool, str]:
+    """Generates and executes a SymPy script to mathematically verify the hypothesis."""
+    title = idea.get('idea', idea).get('Title', 'Unknown')
+    hypothesis = idea.get('idea', idea).get('Short Hypothesis', '')
+    
+    print(f"   [VerificationAgent] Mathematically vetting: {title}")
+    
+    prompt_text = idea_judge_prompt.format(title=title, hypothesis=hypothesis)
+    msg_history = []
+    
+    for attempt in range(max_retries):
+        try:
+            loop = asyncio.get_event_loop()
+            response_text, _ = await loop.run_in_executor(
+                None, get_response_from_llm, prompt_text,
+                client, model, "You are a mathematical code generator.", msg_history
+            )
+            
+            # Extract the Python code
+            match = re.search(r'```python\n(.*?)\n```', response_text, re.DOTALL)
+            if not match:
+                match = re.search(r'```(.*?)```', response_text, re.DOTALL)
+            
+            if not match:
+                raise ValueError("No Python code block found in response.")
+                
+            code_to_run = match.group(1).strip()
+            
+            # Execute the code and capture stdout
+            stdout_capture = io.StringIO()
+            with contextlib.redirect_stdout(stdout_capture):
+                # Using a restricted globals dictionary for basic safety
+                exec_globals = {"sympy": sympy, "__builtins__": __builtins__}
+                exec(code_to_run, exec_globals)
+                
+            output = stdout_capture.getvalue().strip()
+            
+            if "VERIFIED" in output:
+                print(f"   [VerificationAgent] ✓ Passed symbolic checks.")
+                return True, "Passed"
+            else:
+                reason = output if output else "Script completed without printing 'VERIFIED'."
+                print(f"   [VerificationAgent] ✗ Vetoed: {reason}")
+                return False, reason
+                
+        except Exception as e:
+            error_msg = str(e)
+            print(f"   [VerificationAgent] Script error on attempt {attempt + 1}: {error_msg}")
+            prompt_text += f"\n\nCorrection required. The previous script threw an error: {error_msg}. Fix the SymPy code and try again."
+            
+    return False, "Failed to generate valid verification script."
+
+
 async def evaluate_and_rank_ideas(ideas: list[dict], evaluated_idea: list[dict], client, model, max_retries: int=10):
     print("\n=======================================================")
     print("🏆 INITIATING IDEA TOURNAMENT (LLM-AS-A-JUDGE) 🏆")
@@ -195,12 +255,6 @@ async def evaluate_and_rank_ideas(ideas: list[dict], evaluated_idea: list[dict],
     unwrapped_ideas = [i.get("idea", i) for i in ideas]
     unwrapped_evaluated_ideas = [i.get("idea", i) for i in evaluated_idea]
     all_unwrapped_ideas = unwrapped_ideas + unwrapped_evaluated_ideas
-
-    # if len(unwrapped_ideas) <= 1:
-    #     print("   Only 1 idea generated. Defaulting as the winner.")
-    #     unwrapped_ideas[0]["Tournament_Score"] = 30  # Default max score
-    #     unwrapped_ideas[0]["Tournament_Justification"] = "Only one idea generated."
-    #     return unwrapped_ideas[0]
 
     # Format the ideas for the prompt
     ideas_text = ""
@@ -301,9 +355,36 @@ async def generate_temp_idea(
         idea_evaluated = idea_str_archive
 
     # Filter out None values (failed generations)
-    new_ideas = [res for res in results if res is not None]
+    raw_new_ideas = [res for res in results if res is not None]
+    
+    print("\n=======================================================")
+    print("🔬 INITIATING SYMBOLIC VERIFICATION PHASE")
+    print("=======================================================")
+    
+    # Run the symbolic verification agent on all newly generated ideas
+    verified_ideas = []
+    for idea in raw_new_ideas:
+        is_valid, reason = await run_symbolic_verification(idea, client, model)
+        if is_valid:
+            verified_ideas.append(idea)
+        else:
+            # Log the mathematically flawed idea so the system doesn't try it again
+            failed_idea_data = idea.get("idea", idea)
+            memory.log_failed_idea(
+                failed_idea_data.get("Name", "Unknown"),
+                failed_idea_data.get("Short Hypothesis", ""),
+                f"Symbolic Verification Veto: {reason}"
+            )
+            
+    if not verified_ideas:
+        print("   ! ALL new ideas failed symbolic verification. Falling back to unverified list to prevent pipeline crash.")
+        verified_ideas = raw_new_ideas
+    else:
+        print(f"   ✓ {len(verified_ideas)} out of {len(raw_new_ideas)} ideas passed strict mathematical vetting.")
 
-    winning_idea, ranked_ideas = await evaluate_and_rank_ideas(new_ideas, idea_evaluated, client, model)
+    # Only pass mathematically verified ideas to the tournament
+    winning_idea, ranked_ideas = await evaluate_and_rank_ideas(verified_ideas, idea_evaluated, client, model)
+
     # Save ONLY the winning idea to the JSON so the rest of the pipeline uses it
     final_output = [{"idea": winning_idea}]
 
@@ -314,7 +395,7 @@ async def generate_temp_idea(
     with open(ini_idea_fname, "w", encoding="utf-8") as fi:
         json.dump(ranked_ideas, fi, indent=4)
 
-    print(f"Stored {len(new_ideas)} generated initial ideas and the previous {len(ranked_ideas)-len(new_ideas)} ideas in {ini_idea_fname}")
+    print(f"Stored {len(verified_ideas)} generated initial ideas and the previous {len(ranked_ideas)-len(verified_ideas)} ideas in {ini_idea_fname}")
     return idea_str_archive
 
 

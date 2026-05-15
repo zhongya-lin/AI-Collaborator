@@ -116,6 +116,25 @@ class IdeaScore(BaseModel):
     justification: str = Field(..., description="A brutal, 2-sentence justification for these scores.")
 
 
+class IdeaJudge(BaseModel):
+    def __init__(self) -> None:
+        self.idea_judge_prompt = """You are a strict Physcial and Mathematical Verification Agent.
+        Review the following research hypothesis:
+        Title: {title}
+        Hypothesis: {hypothesis}
+
+        Write a short, self-contained Python script using the `sympy` library to verify the fundamental mathematical consistency and physical validity of the core claims.
+        Depending on the specific physics or biophysics sub-field, your script should symbolically define the relevant variables and test for universal constraints, such as:
+        1. Dimensional analysis and unit consistency across the proposed governing equations.
+        2. Conservation laws (e.g., verifying that a proposed energy or mass functional remains invariant).
+        3. Asymptotic and limit behavior (e.g., checking for non-physical singularities when $r \\to 0$ or $t \\to \\infty$).
+        4. Stability of basic steady-states or equilibrium conditions.
+
+        The script MUST print "VERIFIED" to standard output if the mathematical logic is sound and physically plausible, or "FAILED: <reason>" if it contains theoretical contradictions or physical impossibilities.
+        Output ONLY the Python code inside ```python ``` blocks. Do not include markdown text outside the block.
+        """
+
+
 class TournamentResult(BaseModel):
     evaluations: list[IdeaScore] = Field(..., description="The scorecards for all submitted ideas.")
 
